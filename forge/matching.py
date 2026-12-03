@@ -5,9 +5,10 @@ from pathlib import Path
 import re
 
 from hydra import compose, initialize_config_dir
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import DictConfig, OmegaConf
 
-from .core import Experiment, ExperimentRun, ExperimentStore, Selection, canonical_config, forge_exclude
+from .core import Experiment, ExperimentRun, ExperimentStore, Selection, canonical_config, flatten_config, forge_exclude
 
 
 
@@ -51,11 +52,11 @@ _SIG_RE = re.compile(r"^[0-9a-f]+(/[0-9a-f]+)?$", re.IGNORECASE)
 def detect_mode(patterns: list[str]) -> str:
     """Infer matching mode from *patterns*.
 
-    - Any pattern containing ``=``  → ``"overrides"``
+    - Any pattern containing ``=`` or starting with ``~`` → ``"overrides"``
     - All patterns look like hex signatures → ``"sigs"``
     - Otherwise → ``"tags"``
     """
-    if not patterns or any("=" in p for p in patterns):
+    if not patterns or any("=" in p or p.startswith("~") for p in patterns):
         return "overrides"
     if all(_SIG_RE.match(p) for p in patterns):
         return "sigs"
@@ -73,16 +74,32 @@ def query(
 
     whole_xps: bool = False,
 ) -> list[Selection]:
-    resolved_store = store or ExperimentStore()
     mode = detect_mode(patterns)
+    parsed = OverridesParser.create().parse_overrides(patterns) if mode == "overrides" else []
+    if any(override.is_delete() and "=" in override.input_line for override in parsed):
+        raise ValueError("Absence queries use ~key without a value")
+    absent_keys = {override.key_or_group for override in parsed if override.is_delete()}
+    overrides = [pattern for pattern in patterns if not pattern.startswith("~")]
+    cfg = None
+    if store is None:
+        cfg = compose_cfg(package, overrides if mode == "overrides" else [],
+                          config_dir=config_dir, config_name=config_name)
+        store = ExperimentStore(root=OmegaConf.select(cfg, "forge.store", default=None))
     if mode == "sigs":
-        matches = select_signatures(patterns, store=resolved_store)
+        matches = select_signatures(patterns, store=store)
     elif mode == "tags":
-        matches = tag_matches(patterns, store=resolved_store, strict=strict)
+        matches = tag_matches(patterns, store=store, strict=strict)
     else:
         base_cfg = compose_cfg(package, [], config_dir=config_dir, config_name=config_name)
-        target_cfg = compose_cfg(package, patterns, config_dir=config_dir, config_name=config_name)
-        matches = config_matches(base_cfg, target_cfg, store=resolved_store, strict=strict)
+        target_cfg = cfg if cfg is not None else compose_cfg(
+            package, overrides, config_dir=config_dir, config_name=config_name)
+        explicit_keys = {
+            override.key_or_group
+            for override in parsed
+            if not override.is_delete()
+        }
+        matches = config_matches(base_cfg, target_cfg, store=store, strict=strict,
+                                 explicit_keys=explicit_keys, absent_keys=absent_keys)
     return whole_experiments(matches) if whole_xps else matches
 
 
@@ -93,16 +110,24 @@ def config_matches(
     *,
     store: ExperimentStore | None = None,
     strict: bool = False,
+    explicit_keys: set[str] | None = None,
+    absent_keys: set[str] | None = None,
 ) -> list[Selection]:
     exclude = forge_exclude(target_cfg)
     if strict:
         constraints = canonical_config(target_cfg, exclude)
     else:
         base_items = dict(canonical_config(base_cfg, exclude))
-        constraints = [(k, v) for k, v in canonical_config(target_cfg, exclude) if base_items.get(k) != v]
+        constraints = [(k, v) for k, v in canonical_config(target_cfg, exclude)
+                       if base_items.get(k) != v or k in (explicit_keys or ())]
+    constraints = [(k, v) for k, v in constraints
+                   if not any(k == key or k.startswith(key + ".") for key in (absent_keys or ()))]
     return [
         match for match in (store or ExperimentStore()).all_selections()
         if all(OmegaConf.select(match.experiment.config, k) == v for k, v in constraints)
+        and (not absent_keys or not any(
+            k == key or k.startswith(key + ".")
+            for k, _ in flatten_config(match.experiment.config) for key in absent_keys))
     ]
 
 
@@ -135,6 +160,7 @@ def select_signatures(
     all_matches = (store or ExperimentStore()).all_selections()
     selected: dict[str, tuple[Experiment, list[ExperimentRun] | None]] = {}
     for signature in signatures:
+        signature = signature.lower()
         for match in all_matches:
             xp = match.experiment
             if "/" not in signature and xp.signature.startswith(signature):

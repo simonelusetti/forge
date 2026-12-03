@@ -10,7 +10,7 @@ Forge tracks experiments by hashing their config, stores run metadata and metric
 pip install -e /path/to/forge
 ```
 
-Tab completion (bash/zsh):
+Optional Bash completion:
 
 ```bash
 echo 'eval "$(register-python-argcomplete forge)"' >> ~/.bashrc
@@ -25,34 +25,49 @@ Forge expects a `conf/` directory with a Hydra config and a `train.py` (or any e
 myproject/
   conf/
     config.yaml
-    runtime.yaml   # optional runtime config
   train.py
   outputs/         # created automatically
 ```
 
 ## Quickstart
 
-**1. Call `start_run` in your training script:**
+**1. Create `conf/config.yaml`:**
+
+```yaml
+model:
+  hidden_size: 64
+  optim:
+    lr: 0.001
+train:
+  epochs: 5
+  steps_per_epoch: 100
+data:
+  dataset: toy
+runtime:
+  seed: 0
+```
+
+**2. Create `train.py`:**
+
+Forge composes the Hydra config and calls `main(cfg)`. Replace the example loss
+calculation with your training code.
 
 ```python
 from forge import start_run
-from omegaconf import DictConfig
-import hydra
 
-@hydra.main(version_base=None, config_path="conf", config_name="config")
-def main(cfg: DictConfig) -> int:
+def main(cfg):
     run = start_run(cfg)           # registers the run, chdirs into its output dir
-
-    # ... training loop ...
     for epoch in range(cfg.train.epochs):
-        loss = train_one_epoch()
+        loss = 1.0 / (epoch + 1)    # replace with your training step
         run.push_log({"loss": loss}, step=epoch)
-
     run.finish({"loss": loss})     # marks run as done, persists final metrics
     return 0
 ```
 
-**2. Run an experiment:**
+Resolve project-relative input paths before `start_run()`, since it changes the
+working directory to the run folder.
+
+**3. Run an experiment:**
 
 ```bash
 cd myproject
@@ -60,7 +75,7 @@ forge run
 forge run model.optim.lr=0.01 train.epochs=10
 ```
 
-Each run is stored under `outputs/xps/<experiment-sig>/<run-id>/` and contains:
+By default, each run is stored under `outputs/xps/<experiment-sig>/<run-id>/` and contains:
 
 | File | Contents |
 |---|---|
@@ -69,33 +84,51 @@ Each run is stored under `outputs/xps/<experiment-sig>/<run-id>/` and contains:
 | `logs.jsonl` | Per-step metrics written by `push_log` |
 | `metrics.json` | Final metrics written by `finish` |
 
-## `forge.store` config key
+The experiment's `config.yaml` is saved one level above the run directory.
 
-The `forge` section of your config controls behaviour:
+## Configuration
+
+Add optional Forge settings to your config:
 
 ```yaml
 forge:
   store: null        # path to outputs dir; defaults to ./outputs
   tags: null         # list of string tags attached to every run
+  attach: false      # reuse the latest done run; error if none exists
   on_finish: null    # optional command argument list; see Completion commands below
   exclude:           # glob patterns for config keys excluded from the experiment signature hash
     - train.steps_per_epoch
-
 ```
 
-`runtime` is stored per-run in `runtime.yaml` and does not affect the experiment signature.
+Launch and management commands use `forge.store`, defaulting to `./outputs` when
+it is missing or `null`. Relative store paths use the launch directory.
+`runtime`, `run`, and `forge` settings are excluded from experiment identity;
+`forge.exclude` excludes additional matching fields. Config snapshots save
+resolved values, with `runtime` saved separately for each run.
+
+Run commands from your project root. For custom locations, put global options
+before the command, for example:
+
+```bash
+forge --config-dir settings --config-name experiment -M experiment run
+forge -P mypackage run              # uses mypackage/conf and mypackage.train
+```
+
+Use `forge <command> --help` for command options. Hydra's `+key=value` syntax adds
+fields that are not declared in your config.
 
 ## Commands
 
-All commands support three **run-selection modes**:
+Commands selecting existing runs automatically detect the selection mode:
 
-| Flag | Mode | Pattern format |
-|---|---|---|
-| *(none)* | Override | Hydra overrides: `key=value` |
-| `-S` / `--sigs` | Signature | Partial 8-char hex signature |
-| `-T` / `--tags` | Tag | String tag names |
+| Mode | Pattern format |
+|---|---|
+| Config | Hydra overrides: `key=value`, or `~key` for absent fields |
+| Signature | Case-insensitive hex prefixes: `abc123` or `abc123/def456` |
+| Tag | Other string patterns, such as `baseline` |
 
-An empty pattern always matches all runs.
+With no patterns, the default selection matches all runs.
+For `info`, `-S` / `--sigs-only` controls output and prints only signatures.
 
 ---
 
@@ -116,12 +149,23 @@ Inspect matching experiments and their runs.
 
 ```bash
 forge info                          # all experiments
-forge info model.optim.lr=0.01      # experiments where lr was overridden to 0.01
-forge info -S abc123                # experiment by signature prefix
-forge info -T my-tag                # experiments with a specific tag
+forge info model.optim.lr=0.01      # experiments with lr=0.01
+forge info abc123                   # experiment and runs by signature prefix
+forge info my-tag                   # experiments with a specific tag
+forge info '~model'                 # experiments with no model field
 forge info --sigs-only              # print only signatures
 forge info --xps-only               # skip per-run details
 ```
+
+Explicit leaf filters such as `model.optim.lr=0.01` apply even when they equal
+the current default. Other differences produced by Hydra composition also act
+as constraints; config group selections filter on those differences.
+For config queries, `--strict` also matches unspecified defaults. Value filters
+ignore `runtime`, `run`, `forge`, and fields matched by `forge.exclude`.
+
+`~key` filters check actual field absence in saved configs; a field set to `null`
+is present. Nested paths such as `~model.dropout` work too, and absence filters
+can be combined with value filters and `--strict`.
 
 ---
 
@@ -132,22 +176,31 @@ Compare metrics across runs in a table.
 ```bash
 forge metrics                       # all runs, compact table
 forge metrics model.optim.lr=0.01
-forge metrics -S abc123 --long      # full table with launched/status columns
+forge metrics abc123 --long         # full table with launched/status columns
 ```
 
-The default compact view collapses varying config keys into a single `overrides` column (e.g. `lr=0.01  epochs=5`). Pass `--long` / `-l` for the full breakdown.
+The compact view groups varying config values under `overrides`.
+Pass `--long` / `-l` for separate config columns, launch times, and statuses.
 
 ---
 
-### `forge grid [globals...] [--run ...] [--sweep ...] [--file YAML]`
+### `forge grid [globals...] [--run ...] [--sweep ...] [--file YAML] [--subprocess]`
 
 Launch a grid of experiments and print an outcome table.
-The grid continues after a failed run, reports its error, and exits nonzero if any run fails.
-Runs that were registered before failing are marked `failed`.
+By default, jobs run sequentially in the current Python process. Ordinary
+exceptions and nonzero return codes are reported, unfinished runs are marked
+`failed`, and the grid continues. An in-process `sys.exit()` stops the grid.
+
+Add `--subprocess` for a fresh Python process per job, using the current
+interpreter. Jobs still run sequentially; process exits and child failures are
+reported before continuing. The command exits nonzero if any job fails.
 
 ```bash
 # Cartesian product: 6 runs (3 lr × 2 epochs)
 forge grid --sweep model.optim.lr=0.001,0.01,0.1 --sweep train.epochs=3,5
+
+# Fresh process per experiment; failures continue to the next job
+forge grid --subprocess --sweep model.optim.lr=0.001,0.01,0.1
 
 # Explicit runs
 forge grid --run data.dataset=toy-text --run data.dataset=toy-image
@@ -177,6 +230,11 @@ product:
 
 `direct` and `product` are independent — they do not cross-product with each other.
 
+Subprocess jobs receive resolved configs and inherit the launch directory and
+Python import paths. Output and tracebacks stream normally. Ctrl+C stops the
+grid and its active child; default SIGTERM handling does the same on the main
+thread. The grid process must remain alive to supervise its child.
+
 ---
 
 ### `forge artifact [patterns...] <glob>`
@@ -187,7 +245,7 @@ List artifact files inside matching run directories. The last argument is always
 forge artifact "*.pt"               # all .pt files in every run
 forge artifact "data/*"             # contents of data/ in every run
 forge artifact model.optim.lr=0.01 "checkpoints/*"
-forge artifact -S abc123 "logs.jsonl"
+forge artifact abc123 "logs.jsonl"
 ```
 
 ---
@@ -203,13 +261,12 @@ forge purge abc123/def456          # delete only this run; preserve sibling runs
 forge purge --force abc123/def456  # same scope, skip confirmation
 ```
 
-Run-specific signatures preserve the selected run scope. The preview
-distinguishes `selected runs` (with their paths) from an `entire experiment`.
-If deleting runs leaves an experiment with no runs, the experiment directory is also removed.
+Without `--force`, Forge asks you to confirm the displayed paths before deleting.
+Run-specific signatures select only those runs and preserve siblings.
 
 ---
 
-### `forge clean [-f]`
+### `forge clean [-F]`
 
 Delete all runs with `status = failed`.
 
@@ -222,7 +279,9 @@ forge clean --force
 
 ### `forge store [patterns...]`
 
-Archive matching experiments to a timestamped snapshot under `outputs/stored/`.
+Move matching whole experiments to a timestamped snapshot under
+`<store>/stored/` (`outputs/stored/` by default). A run-specific selector also
+archives its entire experiment.
 
 ```bash
 forge store                         # archive everything
@@ -239,9 +298,12 @@ Every run has a `status` field in `meta.json`:
 |---|---|
 | `running` | Set at launch |
 | `done` | Set by `run.finish()` |
-| `failed` | Set automatically if the process exits without calling `finish` |
+| `failed` | Unfinished at normal shutdown, or finalized as failed by a grid |
 
-The `failed` status is written by an `atexit` handler — no try/except needed in your code.
+Failures receive a `finished_on` timestamp. Main-thread runs handle `SIGTERM`
+through normal shutdown when its default handler is active; existing custom or
+ignored handlers are preserved. `SIGKILL` can leave a standalone run marked
+`running`; a surviving `--subprocess` grid finalizes its registered child runs.
 
 ## Completion commands
 
@@ -255,34 +317,129 @@ folder) and `FORGE_STATUS` (`done` or `failed`) in its environment. Arguments ar
 passed directly, without a shell. Use an absolute script path or a command on
 `PATH`; it runs synchronously in the run folder and should return promptly.
 
-The command is saved per run and excluded from experiment signatures. Errors
-produce warnings without changing results; repeated `finish()` calls do not
-resend it. `null` or `[]` disables it. Grid failures notify immediately; other
-unfinished runs notify at normal Python shutdown, but not after `SIGKILL`.
+Errors produce warnings without changing results; repeated `finish()` calls do
+not resend the command. `null` or `[]` disables it.
 
 ---
 
 ## Programmatic API
 
-All CLI commands have a corresponding function importable from `forge`:
+Launch grids and query artifacts from Python using the same project config:
 
 ```python
-from forge import (
-    start_run,        # start a run from a Hydra config
-    run,              # compose config + call main()
-    query,            # query experiments/runs
-    artifacts,        # find files inside run directories
-    grid,             # launch a grid of experiments
-    failed_runs,      # list all failed runs
-    purge,            # delete selections
-    store_targets,    # archive selections
-)
-```
+from forge import artifacts, grid, query
 
-```python
-from forge import artifacts, query
+runs = grid(None, [], [], {"model.optim.lr": [0.001, 0.01]}, subprocess=True)
 
 # Find all checkpoint files in runs where lr=0.001
 for run, files in artifacts(query(["model.optim.lr=0.001"]), "checkpoints/*.pt"):
     print(run.signature, files)
+```
+
+## Common patterns
+
+Snippets using `run` belong inside your entry point after `start_run(cfg)`.
+
+### Isolated jobs, priorities, readiness, and stopping
+
+For process isolation alone, use `forge grid --subprocess`. For custom job order
+and readiness checks, a client-side loop can use the existing CLI:
+
+Run this from your project root. Higher priorities run first; equal priorities
+keep their input order. Replace `ready` with your project's resource check.
+Create `STOP` to finish the active job and prevent further launches.
+
+```python
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+jobs = [(10, ["model.optim.lr=0.001"]), (0, ["model.optim.lr=0.01"])]
+stop = Path("STOP")
+
+def ready(overrides):
+    return True  # Project-specific resource check; True needs no waiting.
+
+for _, overrides in sorted(jobs, key=lambda job: -job[0]):
+    while not stop.exists() and not ready(overrides):
+        time.sleep(5)
+    if stop.exists():
+        break
+    result = subprocess.run([sys.executable, "-m", "forge.cli", "run", *overrides])
+    print(overrides, result.returncode)
+```
+
+This simple loop waits for each job in order.
+
+### Preview configs without executing them
+
+Use `forge info` for saved-run inventory. To preview configurations and signatures
+for proposed experiments, compose them without calling the entry point:
+
+```python
+from forge import canonical_signature, compose_cfg
+
+for lr in [0.001, 0.01]:
+    overrides = [f"model.optim.lr={lr}"]
+    cfg = compose_cfg(None, overrides)
+    print(canonical_signature(cfg), overrides)
+```
+
+### Reuse a completed run
+
+Declare `forge.attach: false` in your config, then opt in with
+`forge run forge.attach=true`. In your entry point, skip work when `start_run`
+returns an existing completed run:
+
+```python
+from forge import start_run
+
+def main(cfg):
+    run = start_run(cfg)
+    if run.status == "done":
+        return 0
+    # ... produce outputs ...
+    run.finish()
+    return 0
+```
+
+Attach selects the latest completed run and raises if none exists. The project
+can inspect its outputs before returning.
+
+### Validate outputs before declaring success
+
+After writing outputs, check your project's requirements before `finish()`.
+An uncaught exception leaves the run unfinished, so Forge marks it failed and
+invokes any configured completion command with `FORGE_STATUS=failed`.
+
+```python
+for name in ["checkpoint.pt", "results.json"]:
+    if not (run.path / name).is_file():
+        raise RuntimeError(f"Missing output: {name}")
+run.finish(metrics)
+```
+
+### Write and discover arbitrary artifacts
+
+Files under `run.path` are artifacts automatically. Write any JSON-compatible
+payload with Python's JSON API, then find it with `forge artifact "results.json"`
+or the `artifacts()` API above:
+
+```python
+import json
+
+payload = {"scores": [0.8, 0.9], "examples_processed": 1000}
+(run.path / "results.json").write_text(json.dumps(payload), encoding="utf-8")
+```
+
+For atomic replacement, write to a unique temporary file in the same directory:
+
+```python
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+with NamedTemporaryFile("w", dir=run.path, encoding="utf-8", delete=False) as tmp:
+    json.dump(payload, tmp)
+Path(tmp.name).replace(run.path / "results.json")
 ```

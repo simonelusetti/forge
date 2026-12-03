@@ -9,7 +9,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import signal
 import subprocess
+import threading
 import typing as tp
 import uuid
 from textwrap import indent
@@ -17,6 +19,7 @@ from textwrap import indent
 from omegaconf import DictConfig, OmegaConf
 
 log = logging.getLogger("forge")
+_run_report: Path | None = None
 
 
 def _notify_finished(meta_path: Path, meta: dict[str, tp.Any]) -> None:
@@ -45,10 +48,16 @@ def _mark_failed_on_exit(meta_path: Path) -> None:
         if meta.get("status") != "running":
             return
         meta["status"] = "failed"
+        meta["finished_on"] = datetime.now(timezone.utc).isoformat()
         meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
     except Exception:
         return  # best-effort; don't let a handler crash obscure the original error
     _notify_finished(meta_path, meta)
+
+
+def _exit_on_sigterm(signum: int, frame: tp.Any) -> None:
+    """Use normal Python shutdown so atexit can finalize unfinished runs."""
+    raise SystemExit(128 + signum)
 
 
 @dataclass(frozen=True)
@@ -106,10 +115,14 @@ def flatten_config(cfg: DictConfig) -> list[tuple[str, tp.Any]]:
 
     def _walk(obj: tp.Any, prefix: str = "") -> tp.Iterator[tuple[str, tp.Any]]:
         if isinstance(obj, dict):
+            if prefix and not obj:
+                yield prefix, {}
             for key in sorted(obj.keys(), key=str):
                 path = f"{prefix}.{key}" if prefix else str(key)
                 yield from _walk(obj[key], path)
         elif isinstance(obj, list):
+            if prefix and not obj:
+                yield prefix, []
             for index, value in enumerate(obj):
                 path = f"{prefix}.{index}" if prefix else str(index)
                 yield from _walk(value, path)
@@ -131,14 +144,30 @@ def forge_exclude(cfg: DictConfig) -> set[str]:
 def canonical_config(cfg: DictConfig, exclude: set[str] | None = None) -> list[tuple[str, tp.Any]]:
     """Flatten *cfg* and remove any keys present in *exclude*."""
     items = [(k, v) for k, v in flatten_config(cfg)
-             if k not in {"run", "runtime", "forge.on_finish"}
-             and not k.startswith(("run.", "runtime.", "forge.on_finish."))]
+             if k not in {"run", "runtime", "forge"}
+             and not k.startswith(("run.", "runtime.", "forge."))]
     return [(k, v) for k, v in items if k not in exclude] if exclude else items
 
 
 def canonical_signature(cfg: DictConfig) -> str:
+    """Hash included values together with their container types and positions."""
+    keys = {k for k, _ in canonical_config(cfg, forge_exclude(cfg))}
+
+    def _walk(obj: tp.Any, prefix: str = "") -> tp.Any:
+        if isinstance(obj, (dict, list)):
+            entries = (sorted(obj.items(), key=lambda item: (type(item[0]).__name__, str(item[0])))
+                       if isinstance(obj, dict) else enumerate(obj))
+            children = []
+            for key, value in entries:
+                path = f"{prefix}.{key}" if prefix else str(key)
+                child = _walk(value, path)
+                if child is not None:
+                    children.append((key, child))
+            return (type(obj).__name__, children) if children or prefix in keys or not prefix else None
+        return ("value", obj) if prefix in keys else None
+
     return sha1(
-        json.dumps(canonical_config(cfg, forge_exclude(cfg)), sort_keys=True, default=str).encode()
+        json.dumps(_walk(OmegaConf.to_container(cfg, resolve=True)), sort_keys=True, default=str).encode()
     ).hexdigest()[:8]
 
 
@@ -177,8 +206,8 @@ class ExperimentStore:
         if OmegaConf.is_config(on_finish):
             on_finish = OmegaConf.to_container(on_finish, resolve=True)
 
-        OmegaConf.save(cfg, exp_dir / "config.yaml")
-        OmegaConf.save(runtime_cfg, run_dir / "runtime.yaml")
+        OmegaConf.save(cfg, exp_dir / "config.yaml", resolve=True)
+        OmegaConf.save(runtime_cfg, run_dir / "runtime.yaml", resolve=True)
         meta_path = run_dir / "meta.json"
         meta_path.write_text(
             json.dumps({"launched_on": launched_on, "finished_on": None, "status": "running",
@@ -187,6 +216,14 @@ class ExperimentStore:
             encoding="utf-8",
         )
         atexit.register(_mark_failed_on_exit, meta_path)
+        if _run_report is not None:
+            report = _run_report / f"{signature}-{run_signature}.json"
+            temporary = report.with_suffix(".tmp")
+            temporary.write_text(json.dumps(str(run_dir)), encoding="utf-8")
+            temporary.replace(report)
+        if (threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL):
+            signal.signal(signal.SIGTERM, _exit_on_sigterm)
         os.chdir(run_dir)
 
         experiment = Experiment(signature=signature, tags=tags, config=cfg, path=exp_dir)

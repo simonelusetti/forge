@@ -4,15 +4,20 @@ from datetime import datetime, timezone
 import importlib
 import importlib.util
 import itertools
+import json
 import os
 from pathlib import Path
 import shutil
+import signal
+from subprocess import CalledProcessError, Popen, TimeoutExpired
 import sys
+from tempfile import TemporaryDirectory
+import threading
 
 from omegaconf import OmegaConf
 
-from .core import ExperimentRun, ExperimentStore, _mark_failed_on_exit
-from .matching import Selection, compose_cfg
+from .core import ExperimentRun, ExperimentStore, _exit_on_sigterm, _mark_failed_on_exit
+from .matching import Selection, compose_cfg, query
 
 
 class GridRunError(RuntimeError):
@@ -54,6 +59,43 @@ def run(
     return int(module.main(cfg) or 0)
 
 
+def _run_subprocess(cfg, package: str | None, main_module: str) -> tuple[Popen, list[ExperimentRun]]:
+    with TemporaryDirectory(prefix="forge-grid-") as scratch:
+        config_path = Path(scratch) / "config.yaml"
+        report_dir = Path(scratch) / "runs"
+        report_dir.mkdir()
+        OmegaConf.save(cfg, config_path, resolve=True)
+        command = [sys.executable, "-m", "forge._worker", str(config_path),
+                   str(report_dir), package or "", main_module]
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        handle_term = (threading.current_thread() is threading.main_thread()
+                       and previous_handler == signal.SIG_DFL)
+        if handle_term:
+            signal.signal(signal.SIGTERM, _exit_on_sigterm)
+        try:
+            process = Popen(command, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+            try:
+                process.wait()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, previous_handler)
+            paths = [Path(json.loads(p.read_text(encoding="utf-8")))
+                     for p in sorted(report_dir.glob("*.json"))]
+            for path in paths:
+                _mark_failed_on_exit(path / "meta.json")
+        runs = [ExperimentStore(path.parents[2]).load_run(path.parent.name, path.name)
+                for path in paths]
+        return process, runs
+
+
 def grid(
     package: str | None,
     global_overrides: list[str],
@@ -63,6 +105,7 @@ def grid(
     main_module: str = "train",
     config_dir: str | None = None,
     config_name: str = "config",
+    subprocess: bool = False,
 ) -> list[ExperimentRun]:
     runs_overrides = [global_overrides + r for r in direct]
 
@@ -83,16 +126,24 @@ def grid(
     for overrides in runs_overrides:
         iteration_store = None
         previous_runs: set[str] = set()
+        created: list[ExperimentRun] = []
         failure = None
         try:
             cfg = compose_cfg(package, overrides, config_dir=config_dir,
                               config_name=config_name)
-            iteration_store = ExperimentStore(root=OmegaConf.select(cfg, "forge.store", default=None))
-            previous_runs = {r.signature for r in iteration_store.list_runs()}
-            exit_code = run(package, overrides, main_module=main_module,
-                            config_dir=config_dir, config_name=config_name)
-            if exit_code:
-                raise RuntimeError(f"entry point returned exit code {exit_code}")
+            if subprocess:
+                process, created = _run_subprocess(cfg, package, main_module)
+                if process.returncode:
+                    raise CalledProcessError(process.returncode, process.args)
+                if any(r.status == "failed" for r in created):
+                    raise RuntimeError("job left unfinished or failed runs")
+            else:
+                iteration_store = ExperimentStore(root=OmegaConf.select(cfg, "forge.store", default=None))
+                previous_runs = {r.signature for r in iteration_store.list_runs()}
+                exit_code = run(package, overrides, main_module=main_module,
+                                config_dir=config_dir, config_name=config_name)
+                if exit_code:
+                    raise RuntimeError(f"entry point returned exit code {exit_code}")
         except Exception as error:
             failure = error
             failures.append((list(overrides), error))
@@ -107,7 +158,7 @@ def grid(
                         _mark_failed_on_exit(recorded.path / "meta.json")
                 created = [iteration_store.load_run(*r.signature.split("/", 1))
                            for r in created]
-            results.extend(created)
+        results.extend(created)
 
     if failures:
         raise GridRunError(results, failures)
@@ -125,11 +176,14 @@ def artifacts(selections: list[Selection], artifact_glob: str) -> list[tuple]:
     return results
 
 
-def failed_runs(*, store: ExperimentStore | None = None) -> list[Selection]:
-    resolved = store or ExperimentStore()
+def failed_runs(*, store: ExperimentStore | None = None,
+                package: str | None = None, config_dir: str | None = None,
+                config_name: str = "config") -> list[Selection]:
+    selections = store.all_selections() if store is not None else query(
+        [], package=package, config_dir=config_dir, config_name=config_name)
     return [
         Selection(sel.experiment, [r for r in (sel.runs or []) if r.status == "failed"])
-        for sel in resolved.all_selections()
+        for sel in selections
         if any(r.status == "failed" for r in (sel.runs or []))
     ]
 

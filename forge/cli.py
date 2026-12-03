@@ -40,6 +40,11 @@ def _info_command(args: argparse.Namespace) -> int:
         print("no xp found")
         return 0
 
+    for index, match in enumerate(matches):
+        if match.runs is None and not args.xps_only:
+            store = ExperimentStore(root=match.experiment.path.parents[1])
+            matches[index] = commands.Selection(match.experiment, store.list_runs(match.experiment.signature))
+
     if args.sigs_only:
         for match in matches:
             print(match.experiment.signature)
@@ -160,7 +165,6 @@ def _artifact_command(args: argparse.Namespace) -> int:
         package=args.package,
         config_dir=args.config_dir,
         config_name=args.config_name,
-        store=ExperimentStore(),
         strict=args.strict,
 
     )
@@ -178,8 +182,8 @@ def _artifact_command(args: argparse.Namespace) -> int:
 
 
 def _clean_command(args: argparse.Namespace) -> int:
-    store = ExperimentStore()
-    targets = commands.failed_runs(store=store)
+    targets = commands.failed_runs(package=args.package, config_dir=args.config_dir,
+                                   config_name=args.config_name)
 
     if not targets:
         print("no failed runs found")
@@ -246,6 +250,7 @@ def _grid_command(args: argparse.Namespace) -> int:
             main_module=args.main_module,
             config_dir=args.config_dir,
             config_name=args.config_name,
+            subprocess=getattr(args, "subprocess", False),
         )
     except commands.GridRunError as error:
         results = error.runs
@@ -275,7 +280,6 @@ def _query(args: argparse.Namespace, *, whole_xps: bool = False) -> list[command
         package=args.package,
         config_dir=args.config_dir,
         config_name=args.config_name,
-        store=ExperimentStore(),
         strict=args.strict,
 
         whole_xps=whole_xps,
@@ -343,6 +347,8 @@ def _build_parser() -> argparse.ArgumentParser:
     clean_parser.set_defaults(handler=_clean_command)
 
     grid_parser = subparsers.add_parser("grid")
+    grid_parser.add_argument("--subprocess", action="store_true",
+                             help="run each experiment sequentially in a fresh Python process")
     grid_parser.add_argument("globals", nargs="*")
     grid_parser.add_argument("-l", "--long", action="store_true")
     grid_parser.add_argument("-s", "--sort", nargs="+", metavar="METRIC")
